@@ -69,6 +69,11 @@ For flaresolverr compatibility allowed format:
 If you use proxy with authorization and use flare-bypasser as package, please,
 read instructions - need to install gost."""
 
+POST_SOLVE_WAIT_ANNOTATION = (
+  "Seconds to wait after challenge solved (before collecting result) to let the page load. "
+  "Default is 0 - don't wait."
+)
+
 solver_args = {
   'command_processors': {},
   'proxy_controller': None,
@@ -210,6 +215,7 @@ async def process_solve_request(
   custom_title_regexps: typing.List[str] = None,
   required_cookies: typing.List[str] = None,
   local_storage: typing.Dict[str, typing.Any] = None,
+  post_solve_wait: float = None,
 ):
   start_timestamp = int(datetime.datetime.timestamp(datetime.datetime.now()) * 1000)
 
@@ -244,6 +250,7 @@ async def process_solve_request(
     solve_request.custom_title_regexps = custom_title_regexps
     solve_request.required_cookies = required_cookies
     solve_request.local_storage = local_storage
+    solve_request.post_solve_wait = post_solve_wait if post_solve_wait is not None else 0
 
     local_solver_args = copy.copy(solver_args)
 
@@ -361,6 +368,10 @@ async def Process_request_in_flaresolverr_format(
     typing.List[DefferedForksModel],
     fastapi.Body(description="Request processing forking model (usable for web sites with ustable challenge loading).")
   ] = None,
+  postSolveWait: typing_extensions.Annotated[
+    float,
+    fastapi.Body(description=POST_SOLVE_WAIT_ANNOTATION)
+  ] = 0,
 ):
   return await process_solve_request(
     url=url,
@@ -370,6 +381,7 @@ async def Process_request_in_flaresolverr_format(
     proxy=proxy,
     params=params,
     forks=forks,
+    post_solve_wait=postSolveWait,
   )
 
 
@@ -421,6 +433,10 @@ async def Get_cookies_after_solve(
       "solving. Values are converted to strings."
     ))
   ] = None,
+  postSolveWait: typing_extensions.Annotated[
+    float,
+    fastapi.Body(description=POST_SOLVE_WAIT_ANNOTATION)
+  ] = 0,
 ):
   return await process_solve_request(
     url=url,
@@ -434,6 +450,7 @@ async def Get_cookies_after_solve(
     custom_title_regexps=custom_title_regexps,
     required_cookies=required_cookies,
     local_storage=localStorage,
+    post_solve_wait=postSolveWait,
   )
 
 
@@ -484,6 +501,10 @@ async def Get_cookies_and_page_content_after_solve(
       "solving. Values are converted to strings."
     ))
   ] = None,
+  postSolveWait: typing_extensions.Annotated[
+    float,
+    fastapi.Body(description=POST_SOLVE_WAIT_ANNOTATION)
+  ] = 0,
 ):
   return await process_solve_request(
     url=url,
@@ -497,6 +518,7 @@ async def Get_cookies_and_page_content_after_solve(
     custom_title_regexps=custom_title_regexps,
     required_cookies=required_cookies,
     local_storage=localStorage,
+    post_solve_wait=postSolveWait,
   )
 
 
@@ -551,6 +573,10 @@ async def Get_cookies_and_POST_request_result(
       "solving. Values are converted to strings."
     ))
   ] = None,
+  postSolveWait: typing_extensions.Annotated[
+    float,
+    fastapi.Body(description=POST_SOLVE_WAIT_ANNOTATION)
+  ] = 0,
   # postDataContentType: typing_extensions.Annotated[
   #   str,
   #   fastapi.Body(description="Content-Type that will be sent.")
@@ -571,6 +597,7 @@ async def Get_cookies_and_POST_request_result(
     custom_title_regexps=custom_title_regexps,
     required_cookies=required_cookies,
     local_storage=localStorage,
+    post_solve_wait=postSolveWait,
   )
 
 
@@ -628,6 +655,10 @@ async def Process_user_custom_command(
       "solving. Values are converted to strings."
     ))
   ] = None,
+  postSolveWait: typing_extensions.Annotated[
+    float,
+    fastapi.Body(description=POST_SOLVE_WAIT_ANNOTATION)
+  ] = 0,
 ):
   return await process_solve_request(
     url=url,
@@ -641,6 +672,7 @@ async def Process_user_custom_command(
     custom_title_regexps=custom_title_regexps,
     required_cookies=required_cookies,
     local_storage=localStorage,
+    post_solve_wait=postSolveWait,
   )
 
 

@@ -74,6 +74,9 @@ class Request(object):
   required_cookies: typing.List[str] = None
   # < localStorage items {key: value} to set for the page origin before solve.
   local_storage: typing.Dict[str, typing.Any] = None
+  # < seconds to wait after challenge solved (for page loading) before collecting
+  # the result. 0 - don't wait.
+  post_solve_wait: float = 0
 
   def __init__(self, _dict=None):
     if _dict:
@@ -595,6 +598,13 @@ class Solver(object):
 
         logger.info(self._log_prefix + "Challenge solving finished")
         await self.save_screenshot('solving_finish')
+
+        # Wait for page loading after challenge solve (if requested).
+        if req.post_solve_wait and req.post_solve_wait > 0:
+          logger.info(
+            self._log_prefix + "To wait " + str(req.post_solve_wait) +
+            "s after challenge solve for page loading")
+          await asyncio.sleep(req.post_solve_wait)
 
       # After solve, don't execute js ! Only extension can (it know page properties),
       # some pages can have problems with js evaluation (blocked js loop, ...)
