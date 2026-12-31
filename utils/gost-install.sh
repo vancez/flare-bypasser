@@ -62,42 +62,50 @@ install_gost() {
         exit 1
         ;;
     esac
-    get_download_url="$base_url/tags/$version"
-    download_url=$(curl -s "$get_download_url" | grep -Eo "\"browser_download_url\": \".*${os}.*${cpu_arch}.*\"" | awk -F'["]' '{print $4}' | head -n1)
+    if [[ "$version" == "latest" ]]; then
+        get_download_url="$base_url/latest"
+    else
+        get_download_url="$base_url/tags/$version"
+    fi
+    download_url=$(curl -fsSL "$get_download_url" | grep -Eo "\"browser_download_url\": \"[^\"]*_${os}_${cpu_arch}\.tar\.gz\"" | awk -F'["]' '{print $4}' | head -n1)
+
+    if [[ -z "$download_url" ]]; then
+        echo "Can't find gost tar.gz download url for ${os}_${cpu_arch} (version: $version)" >&2
+        exit 1
+    fi
 
     # Download the binary
     echo "Downloading gost version $version... (by $download_url)"
-    curl -fsSL -o gost.tar.gz "$download_url" || ( echo "gost download by $download_url failed" >&2 ; exit 1 ; )
+    curl -fsSL -o gost.tar.gz "$download_url" || { echo "gost download by $download_url failed" >&2 ; exit 1 ; }
 
     # Extract and install the binary
     echo "Installing gost..."
-    tar -xzf gost.tar.gz || ( echo "gost unarchive failed by $download_url" >&2 ; exit 1 ; )
-    chmod +x gost
-    mv gost /usr/local/bin/gost || ( echo "gost not found after install" >&2 ; exit 1 ; )
+    tar -xzf gost.tar.gz || { echo "gost unarchive failed by $download_url" >&2 ; exit 1 ; }
+    chmod +x gost || { echo "gost binary not found after unarchive" >&2 ; exit 1 ; }
+    mv gost /usr/local/bin/gost || { echo "gost not found after install" >&2 ; exit 1 ; }
 
     echo "gost installation completed!"
 }
 
-# Retrieve available versions from GitHub API
-curl -s "$base_url" >/tmp/gost-versions.out 2>/tmp/gost-versions.err || (
-  echo "can't get available gost versions:" >&2 ;
-  cat /tmp/gost-versions.err >&2 ;
-  exit 1 ;
-)
-
-versions=$(curl -s "$base_url" 2>/dev/null | grep -oP 'tag_name": "\K[^"]+')
-
-if [[ "$versions" == "" ]]; then
-  echo "Can't get versions by url: $base_url" >&2
-  exit 1
-fi
-
 # Check if --install option provided
 if [[ "$1" == "--install" ]]; then
-    # Install the latest version automatically
-    latest_version=$(echo "$versions" | head -n 1)
-    install_gost $latest_version
+    # Install the latest stable version automatically
+    install_gost "latest"
 else
+    # Retrieve available versions from GitHub API
+    curl -fsSL "$base_url" >/tmp/gost-versions.out 2>/tmp/gost-versions.err || {
+      echo "can't get available gost versions:" >&2 ;
+      cat /tmp/gost-versions.err >&2 ;
+      exit 1 ;
+    }
+
+    versions=$(grep -oP 'tag_name": "\K[^"]+' /tmp/gost-versions.out)
+
+    if [[ "$versions" == "" ]]; then
+      echo "Can't get versions by url: $base_url" >&2
+      exit 1
+    fi
+
     # Display available versions to the user
     echo "Available gost versions:"
     select version in $versions; do
