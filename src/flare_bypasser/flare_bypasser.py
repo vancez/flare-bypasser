@@ -721,6 +721,18 @@ class Solver(object):
     return rect_contours
 
   @staticmethod
+  def _rect_iou(contour1, contour2) -> float:
+    x1, y1, w1, h1 = cv2.boundingRect(contour1)
+    x2, y2, w2, h2 = cv2.boundingRect(contour2)
+    inter_w = min(x1 + w1, x2 + w2) - max(x1, x2)
+    inter_h = min(y1 + h1, y2 + h2) - max(y1, y2)
+    if inter_w <= 0 or inter_h <= 0:
+      return 0.0
+    inter_area = inter_w * inter_h
+    union_area = w1 * h1 + w2 * h2 - inter_area
+    return inter_area / union_area if union_area > 0 else 0.0
+
+  @staticmethod
   def get_flare_click_point(image, logger = None, save_steps_dir: str = None, log_prefix = ''):
     rect_contours = Solver._get_flare_rect_contours(image, save_steps_dir=save_steps_dir)
 
@@ -728,11 +740,17 @@ class Solver(object):
 
     # pack low distance contours (one rect can be present as 2 contours: inner, outer)
     # remove buggest contour
+    # Only contours with nearly the same bounding rect are treated as inner/outer
+    # pair of the same rectangle. Without this check unrelated small contours
+    # (e.g. a glyph with similar area) could drop the checkbox contour.
     res_rect_contours = []
     prev_c_pair = None
 
     for c_pair in rect_contours:  # go from lowest to biggest
-      if prev_c_pair is None or abs(c_pair[0] - prev_c_pair[0]) / c_pair[0] > 0.5:
+      if prev_c_pair is None or (
+        abs(c_pair[0] - prev_c_pair[0]) / c_pair[0] > 0.5 or
+        Solver._rect_iou(c_pair[1], prev_c_pair[1]) <= 0.7
+      ):
         res_rect_contours.append(c_pair)
         prev_c_pair = c_pair
 
@@ -767,8 +785,10 @@ class Solver(object):
             # Checkbox found.
             c1_x, c1_y, c1_w, c1_h = cv2.boundingRect(rect_contours[area1_index][1])
             c2_x, c2_y, c2_w, c2_h = cv2.boundingRect(check_c[1])
-            if c1_x >= c2_x and c1_x <= c2_x + c2_w and c1_y >= c2_y and c1_y <= c2_y + c2_h:
-              x2, y2, w2, h2 = cv2.boundingRect(check_c[1])
+            if (
+              c1_x >= c2_x and c1_x + c1_w <= c2_x + c2_w and
+              c1_y >= c2_y and c1_y + c1_h <= c2_y + c2_h
+            ):
               return [random.randint(c1_x + 2, c1_x + c1_w - 2), random.randint(c1_y + 2, c1_y + c1_h - 2)]
 
     return None
