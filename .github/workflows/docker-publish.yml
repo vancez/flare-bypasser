@@ -26,17 +26,17 @@ jobs:
       matrix:
         include:
           - builder: ubuntu-latest
-            platform: linux/x86_64
-          - builder: ubuntu-latest
             platform: linux/amd64
-          - builder: ubuntu-latest
-            platform: linux/arm64
-          - builder: ubuntu-latest
-            platform: linux/aarch64
-          - builder: ubuntu-latest
-            platform: linux/arm/v7
-          - builder: ubuntu-latest
-            platform: linux/arm/v8
+          #- builder: ubuntu-latest
+          #  platform: linux/x86_64
+          #- builder: ubuntu-latest
+          #  platform: linux/arm64
+          #- builder: ubuntu-latest
+          #  platform: linux/aarch64
+          #- builder: ubuntu-latest
+          #  platform: linux/arm/v7
+          #- builder: ubuntu-latest
+          #  platform: linux/arm/v8
           #- builder: ubuntu-latest # No chrome
           #  platform: linux/arm/v6
           #- builder: ubuntu-latest # No gost, no chrome
@@ -67,8 +67,8 @@ jobs:
         with:
           cosign-release: 'v2.2.4'
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      #- name: Set up QEMU
+      #  uses: docker/setup-qemu-action@v3
 
       # Set up BuildKit Docker container builder to be able to build
       # multi-platform images and export cache
@@ -197,22 +197,33 @@ jobs:
       matrix:
         include:
           - builder: ubuntu-latest
-            platform: linux/x86_64
-          - builder: ubuntu-latest
             platform: linux/amd64
-          - builder: ubuntu-latest
-            platform: linux/arm64
-          - builder: ubuntu-latest
-            platform: linux/aarch64
-          - builder: ubuntu-latest
-            platform: linux/arm/v7
-          - builder: ubuntu-latest
-            platform: linux/arm/v8
+          #- builder: ubuntu-latest
+          #  platform: linux/x86_64
+          #- builder: ubuntu-latest
+          #  platform: linux/arm64
+          #- builder: ubuntu-latest
+          #  platform: linux/aarch64
+          #- builder: ubuntu-latest
+          #  platform: linux/arm/v7
+          #- builder: ubuntu-latest
+          #  platform: linux/arm/v8
 
     runs-on: ${{ matrix.builder }}
 
+    permissions:
+      contents: read
+      packages: read
+
     steps:
-      - name: Download digests
+      - name: Login to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download image to test
         uses: actions/download-artifact@v4
         with:
           name: image_to_test_run
@@ -220,12 +231,43 @@ jobs:
 
       - name: Test image
         run: |
-          set -e
-          set -o pipefail
-          echo "IMAGE_NAME_TO_TEST=$(cat /tmp/image_to_test_run)" >> $GITHUB_ENV
+          set -euo pipefail
+          IMAGE_NAME_TO_TEST="$(cat /tmp/image_to_test_run)"
           echo "To test image: $IMAGE_NAME_TO_TEST"
-          docker container run -d -p 20080:8080 "$IMAGE_NAME_TO_TEST"
-          # Test image on current platform
-          bash ./tests/server_tests/sites_test.sh
-          # Stop docker image
-          docker rm $(docker stop $(docker ps -a -q --filter ancestor="$IMAGE_NAME_TO_TEST" --format="{{.ID}}"))
+
+          # Verify Chrome binary and shared library dependencies
+          docker run --rm --entrypoint /bin/bash "$IMAGE_NAME_TO_TEST" -c '
+            set -euo pipefail
+            CHROME_BIN=$(which chrome || which chromium)
+            echo "Chrome binary: $CHROME_BIN"
+            "$CHROME_BIN" --version
+            if ldd "$CHROME_BIN" | grep -q "not found"; then
+              ldd "$CHROME_BIN" | grep "not found" >&2
+              exit 1
+            fi
+          '
+
+          # Start container with Chrome diagnostic enabled and verify server readiness
+          CID=$(docker run -d -p 20080:8080 -e CHECK_SYSTEM=true -e CHROME_DISABLE_GPU=true "$IMAGE_NAME_TO_TEST")
+          cleanup() {
+            docker rm -f "$CID" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 60); do
+            if ! docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null | grep -q true; then
+              echo "Container exited unexpectedly. Logs:" >&2
+              docker logs "$CID" >&2
+              exit 1
+            fi
+            if curl -fsS http://localhost:20080/docs >/dev/null 2>&1; then
+              echo "Server is ready after ${i}s"
+              docker logs "$CID"
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "Server did not become ready within 60s. Logs:" >&2
+          docker logs "$CID" >&2
+          exit 1

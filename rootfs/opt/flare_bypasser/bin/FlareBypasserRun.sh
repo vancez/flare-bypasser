@@ -35,9 +35,6 @@ chrome_diagnostic() {
     --disable-features=IsolateOrigins,site-per-process \
     --disable-session-crashed-bubble \
     --disable-search-engine-choice-screen \
-    --user-data-dir=/tmp/chrome_testing_run/ \
-    --disable-features=IsolateOrigins,site-per-process \
-    --disable-session-crashed-bubble \
     --no-sandbox \
     --remote-debugging-host=127.0.0.1 \
     --remote-debugging-port=44444 \
@@ -165,7 +162,7 @@ if [ "$FORKS" != "" ] ; then
 fi
 
 echo "Run server $(pip show flare-bypasser | grep Version | awk '{print $2}'
-), chrome: $(/usr/bin/chrome --version
+), chrome: $("$CHROME_BIN" --version
 ), extensions: $EXTENSION_MODULES, add params: $ADD_PARAMS"
 
 flare_bypass_server -b 0.0.0.0:8080 $EXTENSION_MODULES_PARAM $ADD_PARAMS 2>&1 | \

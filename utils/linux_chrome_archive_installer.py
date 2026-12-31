@@ -5,6 +5,7 @@ import logging
 import json
 import zipfile
 import argparse
+import subprocess
 from urllib.request import urlretrieve, urlopen
 
 
@@ -64,8 +65,6 @@ def download_and_install(version_prefix = None, install_root = None, arch = 'x86
 
         if local_chrome_download_url is not None:
           chrome_download_url = local_chrome_download_url
-          if version_prefix is not None:
-            break
 
   if chrome_download_url is None:
     raise Exception("Can't find download urls")
@@ -81,9 +80,14 @@ def download_and_install(version_prefix = None, install_root = None, arch = 'x86
   os.chmod(os.path.join(extract_root, 'chrome_crashpad_handler'), 0o755)
   os.chmod(os.path.join(extract_root, 'chrome_sandbox'), 0o755)
 
-  os.system(
-    "sed -i 's/Google Chrome for Testing/Google Chrome\\x00for Testing/' " +
-    str(extract_root) + "/chrome")
+  subprocess.run(
+    [
+      "sed", "-i",
+      r"s/Google Chrome for Testing/Google Chrome\x00for Testing/",
+      os.path.join(extract_root, "chrome"),
+    ],
+    check=True,
+  )
   return True
 
 
