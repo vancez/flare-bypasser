@@ -69,6 +69,11 @@ class Request(object):
   params: dict = None
   custom_challenge_selectors: typing.List[str] = None
   custom_title_regexps: typing.List[str] = None
+  # < cookie names that should be present to consider challenge as not detected
+  # (for example: ["cf_clearance"]). None/empty - don't check cookies.
+  required_cookies: typing.List[str] = None
+  # < localStorage items {key: value} to set for the page origin before solve.
+  local_storage: typing.Dict[str, typing.Any] = None
 
   def __init__(self, _dict=None):
     if _dict:
@@ -81,6 +86,7 @@ class Request(object):
 class Response:
   url: str = None
   cookies: list = None
+  local_storage: typing.Dict[str, str] = None
   user_agent: str = None
   message: str = None
   response = None
@@ -450,6 +456,16 @@ class Solver(object):
       logger.info(self._log_prefix + "Challenge step #" + str(attempt))
       await self.save_screenshot('attempt')
 
+      # Check required cookies before page analysis: cookies are set only when
+      # the challenge is really passed and they don't depend on page state.
+      # Page checks (title/DOM queries) can be slow or fail for a while on
+      # heavy or js-blocked pages even after solving, and without this check
+      # such page looks like a not solved challenge forever.
+      if req.required_cookies and await self._driver.has_cookies(req.required_cookies):
+        logger.info(
+          self._log_prefix + "Required cookies are set on step #" + str(attempt))
+        break
+
       # check that challenge present (wait when it will disappear after click)
       challenge_found = await self._check_challenge(req)
 
@@ -486,7 +502,11 @@ class Solver(object):
         else:
           logger.info(self._log_prefix + "Checkbox isn't found")
       elif challenge_found is None:  # < Page isn't loaded.
-        logger.info("Page isn't loaded on step #" + str(attempt))
+        logger.info(self._log_prefix + "Page isn't loaded on step #" + str(attempt))
+      elif req.required_cookies:
+        # < Challenge isn't found, but required cookies isn't set yet (checked
+        # above) - wait.
+        logger.info(self._log_prefix + "Wait cookie on step #" + str(attempt))
       else:  # < Challenge isn't found.
         logger.info(self._log_prefix + "Challenge disappeared on step #" + str(attempt))
         break
@@ -530,11 +550,24 @@ class Solver(object):
       await self.save_screenshot('evil_logic')
 
       step = 'set cookies'
+      reload_page = False
 
       # set cookies if required
       if preprocessed_req.cookies:
         logger.debug(self._log_prefix + 'Setting cookies...')
         await self._driver.set_cookies(preprocessed_req.cookies)
+        reload_page = True
+
+      step = 'set localStorage'
+
+      # localStorage is origin scoped, so it's set on the already opened page,
+      # then page is reloaded to make items visible for site js.
+      if preprocessed_req.local_storage:
+        logger.debug(self._log_prefix + 'Setting localStorage...')
+        if await self._driver.set_local_storage(preprocessed_req.local_storage):
+          reload_page = True
+
+      if reload_page:
         await self._driver.get(preprocessed_req.url)
 
       step = 'check challenge'
@@ -543,13 +576,19 @@ class Solver(object):
 
       await self.save_screenshot('after_challenge_check')
 
-      if not challenge_found:
+      # required_cookies is empty - don't check cookies
+      if not challenge_found and (
+        not req.required_cookies or await self._driver.has_cookies(req.required_cookies)
+      ):
         await self.save_screenshot('no_challenge_found')
         logger.info(self._log_prefix + "Challenge not detected!")
         res.message = "Challenge not detected!"
-      else:  # first challenge found
+      else:  # challenge found or page state is unknown yet
         step = 'solve challenge'
-        logger.info(self._log_prefix + "Challenge detected, to solve it")
+        if challenge_found:
+          logger.info(self._log_prefix + "Challenge detected, to solve it")
+        else:
+          logger.info(self._log_prefix + "Page isn't loaded yet, to wait for it")
 
         await self._challenge_wait_and_click_loop(req)
         res.message = "Challenge solved!"  # expect exception if challenge isn't solved
@@ -560,10 +599,11 @@ class Solver(object):
       # After solve, don't execute js ! Only extension can (it know page properties),
       # some pages can have problems with js evaluation (blocked js loop, ...)
       # Ask required page traits in parallel
-      step = 'get url,cookies,user-agent'
+      step = 'get url,cookies,localStorage,user-agent'
       await asyncio.gather(
         self._fill_response_current_url(res),
         self._fill_response_cookies(res),
+        self._fill_response_local_storage(res),
         return_exceptions=True)
 
       step = 'command processing'
@@ -581,6 +621,9 @@ class Solver(object):
 
   async def _fill_response_cookies(self, response: Response):
     response.cookies = await self._driver.get_cookies()
+
+  async def _fill_response_local_storage(self, response: Response):
+    response.local_storage = await self._driver.get_local_storage()
 
   # We use separate driver instance for fill user-agent !
   # For fill user-agent we need to execute js,

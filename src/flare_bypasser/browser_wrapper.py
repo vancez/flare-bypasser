@@ -6,6 +6,7 @@ import uuid
 import shutil
 import logging
 import time
+import urllib.parse
 
 import cv2
 
@@ -150,18 +151,35 @@ class BrowserWrapper(object):
 
   # return (title, loaded flag)
   async def title(self) -> typing.Tuple[str, bool]:
+    # Fast title lookup.
+    # zendriver.Tab.select fetches the whole DOM tree (DOM.getDocument(depth=-1,
+    # pierce=True)) to create Element objects: on big pages whole tree
+    # serialization is slow, it can exceed the select timeout and then a fully
+    # loaded page looks like an unloaded one ("Page isn't loaded" in bypasser).
+    # Title always lives in <head> of the main document, so query it by cheap
+    # CDP calls: document -> querySelector('title') -> text child.
+    async def get_title_text():
+      doc = await self._page.send(zendriver.cdp.dom.get_document(depth=1))
+      title_node_id = await self._page.send(
+        zendriver.cdp.dom.query_selector(doc.node_id, 'title'))
+      if not title_node_id:  # < no title element
+        return None
+      title_node = await self._page.send(
+        zendriver.cdp.dom.describe_node(node_id=title_node_id, depth=1))
+      return ''.join(
+        child.node_value for child in (title_node.children or [])
+        if child.node_type == 3  # < text node
+      )
+
     try:
       res = await asyncio.wait_for(
         self._reliable_call_driver(
-          zendriver.Tab.select,  # < self._page.select("title", timeout=0)
-          self._page,
-          "title",
-          timeout=0,
-          call_name='title:select'
+          get_title_text,
+          call_name='title:query'
         ),
         self._select_call_timeout  # < title can hangs on page loading (no CDP response), repeat title call in bypasser
       )
-      return (res.text, True)
+      return (res, True)
     except zendriver.core.connection.ProtocolException as e:
       if "could not find node with given id" in str(e).lower():
         # DOM tree changed in runtime
@@ -169,6 +187,7 @@ class BrowserWrapper(object):
       if "dom agent hasn't been enabled" in str(e).lower():
         # Ignore "DOM agent isn't enabled" on DOM.disable
         return (None, True)
+      raise e from e
     except asyncio.TimeoutError as e:
       if "time ran out while waiting for " in str(e).lower():
         # < zendriver timeout on element waiting
@@ -202,6 +221,59 @@ class BrowserWrapper(object):
     except asyncio.TimeoutError:
       return 0
 
+  # Shadow DOM aware iframe search.
+  # Tab.select_all/query_selector_all use DOM.querySelectorAll(document_node_id, selector):
+  # it doesn't traverse shadow roots, and node ids can become stale
+  # ("Could not find node with given id") when DOM changes in runtime.
+  # Here we request the whole tree once (pierce=True includes shadow roots,
+  # both open and closed) and walk it in python: no node id round-trips.
+  async def get_iframes(self, url_substrs: typing.List[str] = None) -> typing.List[dict]:
+    root = await self._reliable_call_driver(
+      # < fresh cdp command per fork (generator can be consumed only once)
+      lambda: self._page.send(zendriver.cdp.dom.get_document(depth=-1, pierce=True)),
+      timeout_step=5,  # < whole tree serialization is slow, don't fork too early
+      call_name='get_iframes:get_document'
+    )
+    res = []
+    stack = [(root, None)]  # < (node, shadow root type of enclosing shadow root)
+    while stack:
+      node, shadow_root_type = stack.pop()
+      if node.node_name == 'IFRAME':
+        attrs = node.attributes or []
+        attr_dict = dict(zip(attrs[0::2], attrs[1::2]))
+        src = attr_dict.get('src', '')
+        if url_substrs is None or any(s.lower() in src.lower() for s in url_substrs):
+          res.append({
+            'src': src,
+            'frame_id': str(node.frame_id) if node.frame_id else None,
+            'backend_node_id': int(node.backend_node_id) if node.backend_node_id else None,
+            'in_shadow_root': shadow_root_type is not None,
+            'shadow_root_type': shadow_root_type.value if shadow_root_type else None,
+          })
+      for child in (node.children or []):
+        stack.append((child, shadow_root_type))
+      if node.content_document is not None:  # < same-origin iframe content
+        stack.append((node.content_document, shadow_root_type))
+      for shadow_root in (node.shadow_roots or []):
+        stack.append((shadow_root, shadow_root.shadow_root_type or shadow_root_type))
+    return res
+
+  # Presence check by frame tree: it's filled for all frames regardless of
+  # shadow DOM nesting (including closed shadow roots) and doesn't use node ids.
+  async def has_frame_url(self, url_substrs: typing.List[str]) -> bool:
+    frame_tree = await self._reliable_call_driver(
+      lambda: self._page.send(zendriver.cdp.page.get_frame_tree()),
+      call_name='has_frame_url:get_frame_tree'
+    )
+
+    def walk(tree) -> bool:
+      url = (tree.frame.url or '').lower()
+      if any(s.lower() in url for s in url_substrs):
+        return True
+      return any(walk(child) for child in (tree.child_frames or []))
+
+    return walk(frame_tree)
+
   async def get(self, url):
     # we work only with one page - close all tabs (excluding first - this close browser)
     for tab_i, tab in enumerate(self._zendriver_driver.tabs):
@@ -234,12 +306,19 @@ class BrowserWrapper(object):
     )
 
   async def get_dom(self):
-    res_dom = await self._reliable_call_driver(
-      zendriver.Tab.get_content,  # < self._page.get_content()
-      self._page,
-      call_name='get DOM'
-    )
-    return (res_dom if res_dom is not None else "")  # zendriver return None sometimes (on error)
+    for i in range(3):
+      try:
+        res_dom = await self._reliable_call_driver(
+          zendriver.Tab.get_content,  # < self._page.get_content()
+          self._page,
+          call_name='get DOM'
+        )
+      except zendriver.core.connection.ProtocolException as e:
+        if "could not find node with given id" in str(e).lower() and i != 2:
+          # DOM tree changed in runtime, repeat with fresh document
+          continue
+        raise e from e
+      return (res_dom if res_dom is not None else "")  # zendriver return None sometimes (on error)
 
   async def get_screenshot(self):  # Return screenshot as cv2 image (numpy array)
     tmp_file_path = None
@@ -300,27 +379,136 @@ class BrowserWrapper(object):
       call_name='set_cookies:set_all'
     )
 
+  # Storage.getCookies is sent as raw CDP command: zendriver cdp Cookie parser
+  # requires 'sameParty' field that is absent in new Chrome versions (it raises
+  # KeyError inside the connection listener - the listener stops and all next
+  # CDP calls hang). Raw result is parsed by wrapper code.
+  @staticmethod
+  def _storage_get_cookies_cdp():
+    result = yield {
+      'method': 'Storage.getCookies',
+      'params': {},
+    }
+    return result
+
+  async def _get_cookies_raw(self) -> typing.List[dict]:
+    result = await self._reliable_call_driver(
+      lambda: self._page.send(BrowserWrapper._storage_get_cookies_cdp()),
+      call_name='get_cookies:raw'
+    )
+    return ((result or {}).get('cookies') or [])
+
+  async def has_cookies(self, names: typing.List[str]) -> bool:
+    # Check that all passed cookies are present (for example: ["cf_clearance"]).
+    cookies = await self._get_cookies_raw()
+    present_names = set(cookie.get('name') for cookie in cookies)
+    return all(name in present_names for name in names)
+
   async def get_cookies(self) -> list[dict]:
     # return list of dict have format: {"name": "...", "value": "..."}
-    zendriver_cookies = await self._reliable_call_driver(
-      getattr(self._zendriver_driver.cookies.__class__, 'get_all'),
-      # < self._zendriver_driver.cookies.get_all(requests_cookie_format=True)
-      self._zendriver_driver.cookies,
-      requests_cookie_format=True,
-      call_name='get_cookies:get_all'
-    )
     res = []
-    # convert array of http.cookiejar.Cookie to expected cookie format
-    for cookie in zendriver_cookies:
+    for cookie in await self._get_cookies_raw():
       res.append({
-        "name": cookie.name,
-        "value": cookie.value,
-        "port": cookie.port,
-        "domain": cookie.domain,
-        "path": cookie.path,
-        "secure": cookie.secure
+        "name": cookie.get('name'),
+        "value": cookie.get('value'),
+        "port": cookie.get('port'),
+        "domain": cookie.get('domain'),
+        "path": cookie.get('path'),
+        "secure": cookie.get('secure')
       })
     return res
+
+  # localStorage is scoped by security origin: <scheme>://<host>(:<port>)
+  # with default ports omitted (same format chrome uses in DOMStorage.StorageId).
+  @staticmethod
+  def _origin_from_url(url: str) -> typing.Optional[str]:
+    try:
+      parsed = urllib.parse.urlsplit(url or '')
+      port = parsed.port
+    except Exception:
+      return None
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+      return None  # < about:blank, data:, chrome-error, ...
+    default_port = 80 if parsed.scheme == 'http' else 443
+    if port is None or port == default_port:
+      return parsed.scheme + '://' + parsed.hostname
+    return parsed.scheme + '://' + parsed.hostname + ':' + str(port)
+
+  # Raw CDP commands for DOMStorage (no page js execution: js can be blocked
+  # on some pages after solve, and localStorage must not depend on page state).
+  @staticmethod
+  def _dom_storage_get_items_cdp(origin: str):
+    result = yield {
+      'method': 'DOMStorage.getDOMStorageItems',
+      'params': {
+        'storageId': {'securityOrigin': origin, 'isLocalStorage': True},
+      },
+    }
+    return result
+
+  @staticmethod
+  def _dom_storage_set_item_cdp(origin: str, key: str, value: str):
+    result = yield {
+      'method': 'DOMStorage.setDOMStorageItem',
+      'params': {
+        'storageId': {'securityOrigin': origin, 'isLocalStorage': True},
+        'key': key,
+        'value': value,
+      },
+    }
+    return result
+
+  async def _current_origin(self) -> typing.Optional[str]:
+    # Page.url from target info can be empty/stale, ask frame tree instead:
+    # page cdp domain, no js execution and no node ids.
+    frame_tree = await self._reliable_call_driver(
+      lambda: self._page.send(zendriver.cdp.page.get_frame_tree()),
+      call_name='current_origin:get_frame_tree'
+    )
+    frame_url = frame_tree.frame.url if frame_tree is not None and frame_tree.frame else ''
+    return BrowserWrapper._origin_from_url(frame_url)
+
+  async def get_local_storage(self) -> typing.Dict[str, str]:
+    # return localStorage items of the current page origin as {key: value}
+    try:
+      origin = await self._current_origin()
+    except zendriver.core.connection.ProtocolException as e:
+      logger.debug("get_local_storage origin: " + str(e))
+      return {}
+    if origin is None:
+      return {}
+    try:
+      result = await self._reliable_call_driver(
+        # < fresh cdp command per fork (generator can be consumed only once)
+        lambda: self._page.send(
+          BrowserWrapper._dom_storage_get_items_cdp(origin)),
+        call_name='get_local_storage:getDOMStorageItems'
+      )
+    except zendriver.core.connection.ProtocolException as e:
+      # Storage isn't available for origin (for example: page isn't loaded yet)
+      logger.debug("get_local_storage: " + str(e))
+      return {}
+    return {
+      entry[0]: entry[1] for entry in ((result or {}).get('entries') or [])
+    }
+
+  async def set_local_storage(self, items: typing.Dict[str, typing.Any]) -> bool:
+    # Set localStorage items for the current page origin.
+    # Page of the target origin should be opened already (localStorage is origin
+    # scoped), open it again after set for make items visible to site js.
+    # Return False if storage can't be used for the current page (about:blank, ...).
+    origin = await self._current_origin()
+    if origin is None:
+      return False
+
+    async def set_all():
+      for key, value in items.items():
+        await self._page.send(
+          BrowserWrapper._dom_storage_set_item_cdp(origin, str(key), str(value)))
+
+    await self._reliable_call_driver(
+      set_all, call_name='set_local_storage:setDOMStorageItem')
+    return True
 
   # Wrap call that allow to repeat driver call after timeout_step
   # Used as workaround for case when chrome don't response on CDP request
@@ -413,19 +601,19 @@ class BrowserWrapper(object):
   @staticmethod
   async def _wait_first(tasks):
     task_features = [asyncio.ensure_future(t) for t in tasks]
-    to_cancel_tasks = []
     try:
-      finished, to_cancel_tasks = await asyncio.wait(
+      finished, _ = await asyncio.wait(
         task_features, return_when = asyncio.FIRST_COMPLETED
       )
       return await next(iter(finished))
-    except asyncio.exceptions.CancelledError:
-      # wait first task canceled for get stack in exception
-      task_features[0].cancel()
-      await task_features[0]
     finally:
-      for t in to_cancel_tasks:
-        t.cancel()
+      # Cancel and wait ALL forks: on cancellation (asyncio.wait_for in title/select)
+      # pending forks are not assigned to to_cancel_tasks and continue work in background:
+      # duplicate Browser.get navigations and DOM.getDocument calls cause
+      # "Could not find node with given id" and hangs on next calls.
+      for t in task_features:
+        if not t.done():
+          t.cancel()
         try:  # Wait task after cancel for avoid "Task exception was never retrieved" and other ...
           await t
         except BaseException:

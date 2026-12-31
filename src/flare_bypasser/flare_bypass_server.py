@@ -111,7 +111,10 @@ class DefferedForksModel(pydantic.BaseModel):
 class HandleCommandResponseSolution(pydantic.BaseModel):
   status: int
   url: str
+  message: typing.Optional[str] = None
   cookies: list[CookieModel] = pydantic.Field(default=[], description='Cookies got after solving')
+  localStorage: typing.Optional[typing.Dict[str, str]] = pydantic.Field(
+    default=None, description='localStorage items got after solving')
   userAgent: typing.Optional[str] = None
   response: typing.Optional[typing.Any] = None
 
@@ -119,8 +122,8 @@ class HandleCommandResponseSolution(pydantic.BaseModel):
 class HandleCommandResponse(pydantic.BaseModel):
   status: str
   message: str
-  startTimestamp: float
-  endTimestamp: float
+  startTimestamp: int
+  endTimestamp: int
   solution: typing.Optional[HandleCommandResponseSolution] = None
   version: str
 
@@ -205,8 +208,10 @@ async def process_solve_request(
   forks: typing.List[DefferedForksModel] = None,  # < Forks for solve. Usable for sites with unstable loading.
   custom_challenge_selectors: typing.List[str] = None,
   custom_title_regexps: typing.List[str] = None,
+  required_cookies: typing.List[str] = None,
+  local_storage: typing.Dict[str, typing.Any] = None,
 ):
-  start_timestamp = datetime.datetime.timestamp(datetime.datetime.now())
+  start_timestamp = int(datetime.datetime.timestamp(datetime.datetime.now()) * 1000)
 
   # Adapt proxy format for canonical representation.
   if proxy is not None and not isinstance(proxy, str):
@@ -237,6 +242,8 @@ async def process_solve_request(
     solve_request.params = params
     solve_request.custom_challenge_selectors = custom_challenge_selectors
     solve_request.custom_title_regexps = custom_title_regexps
+    solve_request.required_cookies = required_cookies
+    solve_request.local_storage = local_storage
 
     local_solver_args = copy.copy(solver_args)
 
@@ -291,13 +298,14 @@ async def process_solve_request(
       status="ok",
       message=solve_response.message,
       startTimestamp=start_timestamp,
-      endTimestamp=datetime.datetime.timestamp(datetime.datetime.now()),
+      endTimestamp=int(datetime.datetime.timestamp(datetime.datetime.now()) * 1000),
       solution=HandleCommandResponseSolution(
         status=200,
         url=solve_response.url,
         cookies=[  # Convert cookiejar.Cookie to CookieModel
           CookieModel(**cookie) for cookie in solve_response.cookies
         ],
+        localStorage=solve_response.local_storage,
         # < pass cookies as dict's (solver don't know about rest model).
         userAgent=solve_response.user_agent,
         message=solve_response.message,
@@ -313,7 +321,7 @@ async def process_solve_request(
       status="error",
       message="Error: " + str(e),
       startTimestamp=start_timestamp,
-      endTimestamp=datetime.datetime.timestamp(datetime.datetime.now()),
+      endTimestamp=int(datetime.datetime.timestamp(datetime.datetime.now()) * 1000),
       version=flare_bypasser.__version__,
     )
 
@@ -399,6 +407,20 @@ async def Get_cookies_after_solve(
     typing.List[str],
     fastapi.Body(description="Custom title regexps for find challenge")
   ] = None,
+  required_cookies: typing_extensions.Annotated[
+    typing.List[str],
+    fastapi.Body(description=(
+      "Cookie names that should be present to consider challenge as not detected "
+      "(for example: ['cf_clearance']). Not passed - don't check cookies."
+    ))
+  ] = None,
+  localStorage: typing_extensions.Annotated[
+    typing.Dict[str, typing.Any],
+    fastapi.Body(description=(
+      "localStorage items ({key: value}) to set for the page origin before "
+      "solving. Values are converted to strings."
+    ))
+  ] = None,
 ):
   return await process_solve_request(
     url=url,
@@ -410,6 +432,8 @@ async def Get_cookies_after_solve(
     forks=forks,
     custom_challenge_selectors=custom_challenge_selectors,
     custom_title_regexps=custom_title_regexps,
+    required_cookies=required_cookies,
+    local_storage=localStorage,
   )
 
 
@@ -446,6 +470,20 @@ async def Get_cookies_and_page_content_after_solve(
     typing.List[str],
     fastapi.Body(description="Custom title regexps for find challenge")
   ] = None,
+  required_cookies: typing_extensions.Annotated[
+    typing.List[str],
+    fastapi.Body(description=(
+      "Cookie names that should be present to consider challenge as not detected "
+      "(for example: ['cf_clearance']). Not passed - don't check cookies."
+    ))
+  ] = None,
+  localStorage: typing_extensions.Annotated[
+    typing.Dict[str, typing.Any],
+    fastapi.Body(description=(
+      "localStorage items ({key: value}) to set for the page origin before "
+      "solving. Values are converted to strings."
+    ))
+  ] = None,
 ):
   return await process_solve_request(
     url=url,
@@ -457,6 +495,8 @@ async def Get_cookies_and_page_content_after_solve(
     forks=forks,
     custom_challenge_selectors=custom_challenge_selectors,
     custom_title_regexps=custom_title_regexps,
+    required_cookies=required_cookies,
+    local_storage=localStorage,
   )
 
 
@@ -497,6 +537,20 @@ async def Get_cookies_and_POST_request_result(
     typing.List[str],
     fastapi.Body(description="Custom title regexps for find challenge")
   ] = None,
+  required_cookies: typing_extensions.Annotated[
+    typing.List[str],
+    fastapi.Body(description=(
+      "Cookie names that should be present to consider challenge as not detected "
+      "(for example: ['cf_clearance']). Not passed - don't check cookies."
+    ))
+  ] = None,
+  localStorage: typing_extensions.Annotated[
+    typing.Dict[str, typing.Any],
+    fastapi.Body(description=(
+      "localStorage items ({key: value}) to set for the page origin before "
+      "solving. Values are converted to strings."
+    ))
+  ] = None,
   # postDataContentType: typing_extensions.Annotated[
   #   str,
   #   fastapi.Body(description="Content-Type that will be sent.")
@@ -515,6 +569,8 @@ async def Get_cookies_and_POST_request_result(
     forks=forks,
     custom_challenge_selectors=custom_challenge_selectors,
     custom_title_regexps=custom_title_regexps,
+    required_cookies=required_cookies,
+    local_storage=localStorage,
   )
 
 
@@ -558,6 +614,20 @@ async def Process_user_custom_command(
     typing.List[str],
     fastapi.Body(description="Custom title regexps for find challenge")
   ] = None,
+  required_cookies: typing_extensions.Annotated[
+    typing.List[str],
+    fastapi.Body(description=(
+      "Cookie names that should be present to consider challenge as not detected "
+      "(for example: ['cf_clearance']). Not passed - don't check cookies."
+    ))
+  ] = None,
+  localStorage: typing_extensions.Annotated[
+    typing.Dict[str, typing.Any],
+    fastapi.Body(description=(
+      "localStorage items ({key: value}) to set for the page origin before "
+      "solving. Values are converted to strings."
+    ))
+  ] = None,
 ):
   return await process_solve_request(
     url=url,
@@ -569,6 +639,8 @@ async def Process_user_custom_command(
     forks=forks,
     custom_challenge_selectors=custom_challenge_selectors,
     custom_title_regexps=custom_title_regexps,
+    required_cookies=required_cookies,
+    local_storage=localStorage,
   )
 
 
